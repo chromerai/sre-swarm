@@ -39,8 +39,13 @@ clean:
 status:
 	@$(COMPOSE_CMD) ps
 
-test: 
-	@python -m pytest -v
+test-unit:
+	cd shared && python -m pytest tests/unit -v
+
+test-integration:
+	cd shared && python -m pytest tests/integration -v -rs -W error
+
+test: test-unit test-integration
 
 logs: 
 	@docker compose -f $(COMPOSE_FILE) logs -f

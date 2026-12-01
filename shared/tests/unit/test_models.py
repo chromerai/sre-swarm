@@ -7,22 +7,18 @@ Unit tests for sre_shared.db.models — SQLAlchemy ORM model definitions.
 
 from __future__ import annotations
 
-import uuid
-from datetime import datetime
-
 import pytest
 from sqlalchemy import inspect, Table, UniqueConstraint, Integer, CheckConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
-from sqlalchemy.exc import IntegrityError
 
 from sre_shared.db.models import (
+    Base,
     Incident,
     RateLimitRecord,
     RemediationState,
     RunbookStats,
     TimelineEvent,
     AuditLog,
-    DetectionMode
 )
 
 # ========================================================================== #
@@ -100,67 +96,7 @@ class TestIncidentModel:
         name, sqltext = checks[0].name, str(checks[0].sqltext)
 
         assert name == "ck_incidents_diagnosis_confidence_range"
-        assert sqltext == "diagnosis_confidence IS NULL OR (diagnosis_confidence >= 0 AND diagnosis_confidence <= 100)"
-
-
-
-
-# ---------------------------------------------------------------------------
-# Incident — DB-enforced constraints (NOT run by default — needs a real
-# session). Un-skip once a DB session fixture exists.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.skip(reason="Requires an async DB session fixture (`db_session`) "
-                          "against a real Postgres — constraints and defaults "
-                          "only fire at flush() time. Wire up the fixture, "
-                          "then remove this marker.")
-class TestIncidentPersistence:
-    """Behavior only the database layer enforces: defaults, constraints."""
-
-    # --- defaults ---
-
-    async def test_defaults_populate_on_flush(self, db_session):
-        inc = Incident(detection_mode=DetectionMode.FULL)
-        db_session.add(inc)
-        await db_session.flush()
-
-        assert type(inc.id) is uuid.UUID
-        assert inc.status == "detecting"
-        assert isinstance(inc.detected_at, datetime)
-        assert isinstance(inc.updated_at, datetime)
-        assert inc.resolved_at is None
-        assert inc.closed_at is None
-
-    # --- nullability ---
-
-    async def test_missing_detection_mode_rejected(self, db_session):
-        db_session.add(Incident(status="testing"))
-        with pytest.raises(IntegrityError):
-            await db_session.flush()
-
-    # --- diagnosis_confidence CheckConstraint (0-100) ---
-
-    @pytest.mark.parametrize("bad_value", [-1, -10, 101, 150, None])
-    async def test_diagnosis_confidence_rejects_out_of_range(
-        self, db_session, bad_value
-    ):
-        db_session.add(
-            Incident(detection_mode=DetectionMode.FULL,
-                     diagnosis_confidence=bad_value)
-        )
-        with pytest.raises(IntegrityError):
-            await db_session.flush()
-
-    @pytest.mark.parametrize("ok_value", [0, 50, 100])
-    async def test_diagnosis_confidence_accepts_valid_range(
-        self, db_session, ok_value
-    ):
-        db_session.add(
-            Incident(detection_mode=DetectionMode.FULL,
-                     diagnosis_confidence=ok_value)
-        )
-        await db_session.flush()  # must not raise
+        assert sqltext == "diagnosis_confidence BETWEEN 0 AND 100"
 
 
 # ---------------------------------------------------------------------------
@@ -332,11 +268,20 @@ class TestRunbookStatsModel:
 # ---------------------------------------------------------------------------
 
 class TestCrossModelConventions:
-    ALL_MODELS = [
-        Incident, TimelineEvent, AuditLog,
-        RemediationState, RateLimitRecord, RunbookStats,
-    ]
+    ALL_MODELS = [mapper.class_ for mapper in Base.registry.mappers]
 
     @pytest.mark.parametrize("model_cls", ALL_MODELS)
     def test_no_model_has_relationships(self, model_cls):
         assert_no_relationships(model_cls)
+
+    @pytest.mark.parametrize("model_cls", [TimelineEvent, AuditLog, RemediationState])
+    def test_incident_id_is_foreign_key(self, model_cls):
+        mapper = inspect(model_cls)
+        assert mapper is not None
+
+        fks = mapper.columns["incident_id"].foreign_keys
+        assert len(fks) == 1
+
+        fk = next(iter(fks))
+
+        assert fk.target_fullname == "incidents.id"
