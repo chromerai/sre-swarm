@@ -17,7 +17,7 @@ logger = get_logger(__name__)
 
 async def init_streams(js: JetStreamContext) -> None:
     """
-    Create or update all JetStream streams defined in streams.py˘
+    Create or update all JetStream streams defined in streams.py
     """
 
     for stream_config in STREAM_CONFIGS:
@@ -88,7 +88,7 @@ async def init_kv_buckets(js: JetStreamContext, settings: Settings) -> None:
         try:
             config = KeyValueConfig(bucket=bucket, ttl=ttl)
             await js.create_key_value(config)
-            print(f" ✅ Createed KV Bucket: {bucket} (ttl={ttl}s)")
+            print(f" ✅ Created KV Bucket: {bucket} (ttl={ttl}s)")
 
             logger.info("kv_bucket_created", bucket=bucket, ttl_seconds=ttl)
 
@@ -129,5 +129,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
-    
     

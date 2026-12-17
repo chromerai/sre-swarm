@@ -268,35 +268,6 @@ class NatsClient:
     # ============================================================== #
     # Key-Value Store (agent heartbeats / liveness)                  #
     # ============================================================== #
-    
-
-    async def ensure_kv_bucket(
-            self,
-            bucket: str,
-            *,
-            ttl_seconds: float,
-    ) -> KeyValue:
-        """
-        Get or create a JetStream KV bucket with the given TTL.
- 
-        Idempotent — safe to call on every connect(). Caches the KeyValue
-        handle per bucket name so repeated calls don't re-hit JetStream.
-
-        Caches the KeyValue handle in-process so repeated calls (or calls
-        from multiple methods) don't re-hit JetStream every time.
-        """
-
-        self._ensure_connected()
-
-        if bucket in self._kv_buckets:
-            return self._kv_buckets[bucket]
-
-        config = KeyValueConfig(bucket=bucket, ttl=ttl_seconds)
-        kv = await self._js.create_key_value(config) # type: ignore[union-attr]
-        self._kv_buckets[bucket] = kv
-
-        logger.info("kv_bucket_ready", bucket=bucket, ttl=ttl_seconds)
-        return kv
 
     async def kv_put(self, bucket: str, key: str, value: bytes) -> None:
         """

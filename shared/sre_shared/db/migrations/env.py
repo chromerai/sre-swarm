@@ -12,7 +12,7 @@ from alembic import context
 from sre_shared.db.models import Base
 from sre_shared.config.settings import settings
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+#sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.

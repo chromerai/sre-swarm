@@ -11,3 +11,4 @@ chroma_db/
 *.egg-info/
 .vscode
 public/*.md
+public/archive/

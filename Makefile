@@ -10,7 +10,7 @@ COMPOSE_CMD := docker compose \
 	-p $(COMPOSE_PROJECT_NAME) \
 	-f $(COMPOSE_FILE)
 
-.PHONY: dev up down clean status logs prune test init
+.PHONY: dev up down clean status logs prune test init test-down
 
 dev: up
 		@echo "✅ Postgres and NATS ready. Run 'make status' to verify."
@@ -43,6 +43,7 @@ test-unit:
 	cd shared && python -m pytest tests/unit -v
 
 test-integration:
+	@$(COMPOSE_CMD) --profile test up -d --wait nats-test
 	cd shared && python -m pytest tests/integration -v -rs -W error
 
 test: test-unit test-integration
@@ -55,4 +56,8 @@ prune:
 
 init:
 	python3 scripts/init_nats.py
+
+test-down:
+	@$(COMPOSE_CMD) --profile test stop nats-test
+
 	
