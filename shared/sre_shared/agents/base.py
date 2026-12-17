@@ -1,10 +1,12 @@
 """
 BaseAgent -> base class for SRE Agents
 
-All agents (Observer, Diagnoser, Remediator, Safety, Orchestrator, Learning)
+All agents (Observer, Diagnoser, Remediator, Safety, Orchestrator, Learner)
 inherit from BaseAgent to get:
-
-
+    - NATS connect / subscribe / publish / drain lifecycle
+    - a heartbeat loop (NATS message plus KV key refresh)
+    - a consistent logging convention
+    - graceful shutdown
 """
 
 from __future__ import annotations
@@ -177,14 +179,13 @@ class BaseAgent(abc.ABC):
 
     async def _heartbeat_loop(self) -> None:
         """
-        Runs until cancelled by stop(). Every agent_hearbeat_interval)seconds (default 30s):
+        Runs until cancelled by stop(). Every agent_hearbeat_interval_seconds (default 30s):
 
             1. publish a heartbeat AgentMessage to AGENT_HEARTBEAT (NATS —
              real-time liveness signal)
             2. put a key into the agent_heartbeats KV bucket, keyed by
              agent_instance_id, with value = last-seen payload. Each put
-             resets that key's TTL clock (bucket TTL = timeout_seconds, set
-             once in ensure_kv_bucket() at start()).
+             resets that key's TTL clock (bucket TTL = timeout_seconds, bucket TTL is set when the bucket is created by scripts/init_nats.py).
  
         """
 
