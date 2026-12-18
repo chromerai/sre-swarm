@@ -179,7 +179,7 @@ class BaseAgent(abc.ABC):
 
     async def _heartbeat_loop(self) -> None:
         """
-        Runs until cancelled by stop(). Every agent_hearbeat_interval_seconds (default 30s):
+        Runs until cancelled by stop(). Every agent_heartbeat_interval_seconds (default 30s):
 
             1. publish a heartbeat AgentMessage to AGENT_HEARTBEAT (NATS —
              real-time liveness signal)

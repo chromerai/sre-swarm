@@ -10,7 +10,7 @@ COMPOSE_CMD := docker compose \
 	-p $(COMPOSE_PROJECT_NAME) \
 	-f $(COMPOSE_FILE)
 
-.PHONY: dev up down clean status logs prune test init test-down
+.PHONY: dev up down clean status logs prune test init test-stop
 
 dev: up
 		@echo "✅ Postgres and NATS ready. Run 'make status' to verify."
@@ -57,7 +57,7 @@ prune:
 init:
 	python3 scripts/init_nats.py
 
-test-down:
+test-stop:
 	@$(COMPOSE_CMD) --profile test stop nats-test
 
 	

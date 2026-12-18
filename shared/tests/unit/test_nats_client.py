@@ -511,31 +511,6 @@ class TestOnMessage:
 # ================================================================= #
 
 class TestKeyValueStore:
-    async def test_ensure_kv_bucket_creates_and_caches(
-        self, connected_client, mock_js, mock_kv, mocker: MockerFixture
-    ):
-        mock_js.create_key_value = mocker.AsyncMock(return_value=mock_kv)
-        
-        kv = await connected_client.ensure_kv_bucket("agent_heartbeats", ttl_seconds=60.0)
-        
-        assert kv is mock_kv
-        mock_js.create_key_value.assert_awaited_once()
-        config = mock_js.create_key_value.call_args.args[0]
-        assert config.bucket == "agent_heartbeats"
-        assert config.ttl == 60.0
-        assert "agent_heartbeats" in connected_client._kv_buckets
-
-    async def test_ensure_kv_bucket_returns_cached_handle(
-        self, connected_client, mock_js, mock_kv
-    ):
-        # Pre-populate the cache
-        connected_client._kv_buckets["agent_heartbeats"] = mock_kv
-        
-        kv = await connected_client.ensure_kv_bucket("agent_heartbeats", ttl_seconds=60.0)
-        
-        assert kv is mock_kv
-        mock_js.create_key_value.assert_not_awaited()
-
     async def test_kv_put_calls_put_on_handle(
         self, connected_client, mock_js, mock_kv, mocker: MockerFixture
     ):

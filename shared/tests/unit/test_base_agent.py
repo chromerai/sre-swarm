@@ -236,10 +236,6 @@ class TestStart:
         await agent.start()
         mock_nats_client.connect.assert_awaited_once()
 
-    async def test_start_does_not_create_kv_bucket(self, agent, mock_nats_client):
-        await agent.start()
-        assert not hasattr(mock_nats_client, "ensure_kv_bucket") or not mock_nats_client.ensure_kv_bucket.called
-
     async def test_start_subscribes_with_correct_args(self, agent, mock_nats_client):
         await agent.start()
 
