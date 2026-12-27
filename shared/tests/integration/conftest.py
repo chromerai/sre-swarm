@@ -1,6 +1,5 @@
 import asyncio
 import os
-import json
 import socket
 import uuid
 import nats
@@ -13,8 +12,9 @@ import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
+from types import SimpleNamespace
 
-from sre_shared.db.models import Incident, RateLimitRecord, TimelineEvent, DetectionMode
+from sre_shared.db.models import Incident, DetectionMode
 from sre_shared.config.settings import Settings
 from sre_shared.messaging.nats_client import NatsClient
 from sre_shared.messaging.streams import STREAM_CONFIGS
@@ -179,3 +179,129 @@ async def incident(db_session):
     db_session.add(inc)
     await db_session.flush()
     return inc
+
+"""
+Shared fakes for the unit tests.
+
+If shared/tests/unit/conftest.py already exists, merge this content into it.
+Fixtures here: fake_nats, logger, agent_settings, eventually.
+"""
+
+
+class RecordingLogger:
+    """Minimal structlog stand-in. Records (level, event, kwargs); bind() shares the record."""
+
+    def __init__(self, events=None, bound=None):
+        self.events = events if events is not None else []
+        self.bound = bound or {}
+
+    def bind(self, **kwargs):
+        return RecordingLogger(self.events, {**self.bound, **kwargs})
+
+    def _record(self, level, event, **kwargs):
+        self.events.append((level, event, kwargs))
+
+    def info(self, event, **kwargs):
+        self._record("info", event, **kwargs)
+
+    def warning(self, event, **kwargs):
+        self._record("warning", event, **kwargs)
+
+    def error(self, event, **kwargs):
+        self._record("error", event, **kwargs)
+
+    def exception(self, event, **kwargs):
+        self._record("error", event, **kwargs)
+
+    def has(self, event):
+        return any(e[1] == event for e in self.events)
+
+    def level_of(self, event):
+        return next((e[0] for e in self.events if e[1] == event), None)
+
+
+class FakeNatsClient:
+    """
+    Stands in for NatsClient. Records what BaseAgent asked it to do.
+
+    calls         ordered list of lifecycle calls ("connect", "subscribe:<subject>", ...)
+    subscriptions subject -> (durable_name, handler)
+    published     list of (subject, AgentMessage) that were accepted
+    kv            (bucket, key) -> bytes
+    raise_on      {"connect" | "subscribe:<subject>" | "publish" | "kv_put" |
+                   "kv_delete" | "close": Exception} makes that call raise
+    """
+
+    def __init__(self):
+        self.calls: list[str] = []
+        self.subscriptions: dict[str, tuple] = {}
+        self.published: list[tuple] = []
+        self.kv: dict[tuple, bytes] = {}
+        self.raise_on: dict[str, Exception] = {}
+        self.connection_lost_cb = None
+        self.closed = False
+        self.publish_count = 0
+        self.kv_put_count = 0
+
+    def _maybe_raise(self, name):
+        exc = self.raise_on.get(name)
+        if exc is not None:
+            raise exc
+
+    def set_connection_lost_callback(self, cb):
+        self.calls.append("set_connection_lost_callback")
+        self.connection_lost_cb = cb
+
+    async def connect(self):
+        self.calls.append("connect")
+        self._maybe_raise("connect")
+
+    async def subscribe(self, subject, handler, *, durable_name=None, **kwargs):
+        self.calls.append(f"subscribe:{subject}")
+        self._maybe_raise(f"subscribe:{subject}")
+        self.subscriptions[subject] = (durable_name, handler)
+
+    async def publish(self, subject, message):
+        self.publish_count += 1
+        self._maybe_raise("publish")
+        self.published.append((subject, message))
+
+    async def kv_put(self, bucket, key, value):
+        self.kv_put_count += 1
+        self._maybe_raise("kv_put")
+        self.kv[(bucket, key)] = value
+
+    async def kv_delete(self, bucket, key):
+        self.calls.append("kv_delete")
+        self._maybe_raise("kv_delete")
+        self.kv.pop((bucket, key), None)
+
+    async def close(self):
+        self.calls.append("close")
+        self.closed = True
+        self._maybe_raise("close")
+
+    def simulate_connection_lost(self):
+        if self.connection_lost_cb is not None:
+            self.connection_lost_cb()
+
+
+@pytest.fixture
+def fake_nats():
+    return FakeNatsClient()
+
+
+@pytest.fixture
+def logger():
+    return RecordingLogger()
+
+
+@pytest.fixture
+def agent_settings():
+    """Settings values BaseAgent and the runner read. Short heartbeat for fast tests."""
+    return SimpleNamespace(
+        nats_url="nats://test:4222",
+        nats_drain_timeout_seconds=0.1,
+        agent_shutdown_margin_seconds=0.1,
+        agent_heartbeat_interval_seconds=0.02,
+    )

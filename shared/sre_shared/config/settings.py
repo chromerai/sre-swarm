@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     #environment
     environment: Literal["development", "production", "test"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    log_json: bool = False
 
     #postgres - individual components, single source of truth
     #postgres_url: str = "postgresql+asyncpg://sre_swarm:simplepassword@localhost:5432/sre_agent"
@@ -49,6 +50,11 @@ class Settings(BaseSettings):
     nats_max_deliver: int = Field(default=5, ge=1)
     agent_heartbeat_interval_seconds: int = Field(default=30, gt=0)
     agent_heartbeat_timeout_seconds: int = Field(default=90, gt=0)
+    nats_drain_timeout_seconds: int = Field(default=10, gt=0)
+
+    agent_drain_timeout_seconds: int = Field(default=15, gt=1)
+
+    agent_shutdown_margin_seconds: int = Field(default=5, gt=1)
     
 
 

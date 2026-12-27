@@ -7,7 +7,7 @@ import structlog
 
 from sre_shared.logging.logger import get_logger, bind_context
 from sre_shared.messaging.schema import AgentMessage
-from nats.js.api import ConsumerConfig, DeliverPolicy, AckPolicy, KeyValueConfig
+from nats.js.api import ConsumerConfig, DeliverPolicy, AckPolicy
 from nats.js.kv import KeyValue
 from nats.js.errors import KeyNotFoundError, KeyDeletedError
 from nats.aio.client import Client as NatsConnection
@@ -53,6 +53,8 @@ class NatsClient:
         # centralized-creation pattern as STREAM_CONFIGS.
         await client.kv_put("agent_heartbeats", "diagnoser-1", b'{"status": "healthy"}')
         value = await client.kv_get("agent_heartbeats", "diagnoser-1")  # None if expired/missing
+        
+        await client.kv_delete("agent_heartbeats", "diagnoser-1")       # idempotent
 
         await client.close()
     """
@@ -65,10 +67,20 @@ class NatsClient:
         self._kv_buckets: dict[str, KeyValue] = {}
 
         self._closing = False
-    
+        self._connection_lost_cb: Callable[[], None] | None = None
+
     # ============================================================= #
     # Connection Management                                         #
     # ============================================================= #
+
+    def set_connection_lost_callback(self, cb: Callable[[], None] | None) -> None:
+        """
+        Register a plain (sync) callback invoked when the connection is
+        permanently lost (reconnect attempts exhausted). NOT called for an
+        intentional close(). The client knows nothing about agents; BaseAgent
+        uses this to mark itself failed.
+        """
+        self._connection_lost_cb = cb
 
     async def connect(self) -> None:
         """
@@ -86,6 +98,7 @@ class NatsClient:
                 self.settings.nats_url,
                 max_reconnect_attempts =    self.settings.nats_max_reconnect_attempts,
                 reconnect_time_wait =       self.settings.nats_reconnect_time_wait,
+                drain_timeout =             self.settings.nats_drain_timeout_seconds,
                 error_cb =                  self._on_error,
                 disconnected_cb =           self._on_disconnect,
                 reconnected_cb =            self._on_reconnect,
@@ -144,7 +157,14 @@ class NatsClient:
 
         for attempt in range(max_retries + 1):
             try:
-                await self._js.publish(subject=subject, payload=payload_bytes) # type: ignore[union-attr]
+                ack = await self._js.publish(subject=subject, payload=payload_bytes, headers={"Nats-Msg-Id": str(message.id)}) # type: ignore[union-attr]
+
+                if ack.duplicate: 
+                    logger.warning(
+                        "publish_deduplicated",
+                        subject=subject,
+                        message_id=str(message.id)
+                    )
                 logger.info(
                     "message_published",
                     subject=subject,
@@ -236,7 +256,8 @@ class NatsClient:
                     subject=subject,
                     incident_id=str(agent_message.incident_id) if agent_message.incident_id is not None else None,
                     correlation_id=str(agent_message.correlation_id),
-                    error=str(exc)
+                    error=str(exc),
+                    exc_info=True
                 )
                 await msg.nak()
             finally:
@@ -252,7 +273,7 @@ class NatsClient:
             filter_subject=subject,
         )
 
-        subcription = await self._js.subscribe(  # type: ignore[union-attr]
+        subscription = await self._js.subscribe(  # type: ignore[union-attr]
             subject,
             cb=_on_message,
             config=consumer_config,
@@ -263,7 +284,7 @@ class NatsClient:
             durable=durable_name,
         )
 
-        return subcription
+        return subscription
 
     # ============================================================== #
     # Key-Value Store (agent heartbeats / liveness)                  #
@@ -315,6 +336,26 @@ class NatsClient:
         self._kv_buckets[bucket] = kv
         return kv
 
+    async def kv_delete(self, bucket: str, key: str) -> None:
+        """
+        Delete a key from the given KV bucket. Idempotent: a key that is
+        already gone (missing, expired or deleted) is not an error.
+
+        Real failures (missing bucket, connection problems) propagate, so the
+        caller decides how to handle them. Mirrors kv_get's treatment of
+        "absent" keys.
+        """
+
+        self._ensure_connected()
+
+        kv = await self._get_kv_handle(bucket)
+
+        try:
+            await kv.delete(key)
+        except (KeyNotFoundError, KeyDeletedError):
+            return
+
+        logger.info("kv_deleted", bucket=bucket, key=key)
     
     # ============================================================== #
     # Request-Reply                                                  #
@@ -428,8 +469,14 @@ class NatsClient:
 
         if self._closing:
             return
-        else:
-            logger.error("nats_connection_closed_unexpectedly")
+        
+        logger.error("nats_connection_closed_unexpectedly")
+
+        if self._connection_lost_cb is not None:
+            try:
+                self._connection_lost_cb()
+            except Exception:
+                logger.error("connection_lost_callback_failed", exc_info=True)
 
 
 def build_message(

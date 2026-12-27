@@ -12,3 +12,14 @@ chroma_db/
 .vscode
 public/*.md
 public/archive/
+*opencode.json
+*opencode
+
+*AGENTS.md
+
+*guide*.*
+
+*test_report*.html
+
+output.txt
+/shared/output.txy

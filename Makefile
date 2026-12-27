@@ -40,13 +40,18 @@ status:
 	@$(COMPOSE_CMD) ps
 
 test-unit:
-	cd shared && python -m pytest tests/unit -v
+	cd shared && python -m pytest tests/unit ../agents -v
 
 test-integration:
 	@$(COMPOSE_CMD) --profile test up -d --wait nats-test
 	cd shared && python -m pytest tests/integration -v -rs -W error
 
 test: test-unit test-integration
+
+test-report:
+	@$(COMPOSE_CMD) --profile test up -d --wait nats-test
+	cd shared && python -m pytest tests/unit ../agents tests/integration -v -rs -W error --html=../test_report.html --self-contained-html
+
 
 logs: 
 	@docker compose -f $(COMPOSE_FILE) logs -f

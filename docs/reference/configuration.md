@@ -4,8 +4,8 @@ Configuration is provided through environment variables and, optionally, a
 `.env` file at the repository root. Variable names are matched
 case-insensitively, and unrecognized variables are ignored.
 
-Settings are loaded once per process through the cached `get_settings()` helper
-in `sre_shared.config.settings`.
+Settings are loaded through the cached `get_settings()` helper in
+`sre_shared.config.settings`; the module exposes that instance as `settings`.
 
 ## Variables
 
@@ -13,6 +13,7 @@ in `sre_shared.config.settings`.
 |---|---|---|
 | `ENVIRONMENT` | `development` | `development`, `production`, or `test` |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
+| `LOG_JSON` | `false` | Boolean |
 | `POSTGRES_USER` | `sre_swarm` | |
 | `POSTGRES_PASSWORD` | `simplepassword` | |
 | `POSTGRES_DB` | `sre_agent` | |
@@ -27,6 +28,9 @@ in `sre_shared.config.settings`.
 | `NATS_MAX_DELIVER` | `5` | At least 1 |
 | `AGENT_HEARTBEAT_INTERVAL_SECONDS` | `30` | Greater than 0 |
 | `AGENT_HEARTBEAT_TIMEOUT_SECONDS` | `90` | Greater than 0 |
+| `NATS_DRAIN_TIMEOUT_SECONDS` | `10` | Greater than 0 |
+| `AGENT_DRAIN_TIMEOUT_SECONDS` | `15` | Greater than 1 |
+| `AGENT_SHUTDOWN_MARGIN_SECONDS` | `5` | Greater than 1 |
 
 ## Derived values
 
@@ -34,14 +38,9 @@ in `sre_shared.config.settings`.
 `POSTGRES_DB`, `POSTGRES_HOST`, and `POSTGRES_PORT`. Setting `POSTGRES_URL`
 directly has no effect.
 
-## Additional environment keys
+## Template
 
-`.env.example` is a broad template. It contains keys for components that are
-not implemented yet (those are currently ignored), and a few values that differ
-from the code defaults above:
-
-- `POSTGRES_URL` is ignored because the URL is computed.
-- `POSTGRES_DB=sre_swarm` overrides the `sre_agent` default if copied.
-- `AGENT_HEARTBEAT_TIMEOUT_SECONDS=30` overrides the `90` default if copied.
-
-Prefer the variables and defaults in the table above when exact values matter.
+`.env.example` contains the implemented settings above with the same defaults
+as `Settings`; copy it to `.env` and adjust values locally (for example the
+Postgres password). Settings for later phases are added when the code that
+consumes them lands.

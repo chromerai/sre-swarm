@@ -22,8 +22,8 @@ Design notes
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 from sqlalchemy.ext.asyncio import ( 
     AsyncSession, 
@@ -34,23 +34,36 @@ from sqlalchemy.ext.asyncio import (
 
 from sre_shared.config.settings import settings
 
+SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
-_engine: AsyncEngine = create_async_engine(
-    settings.postgres_url,
-    echo=settings.environment == "development",  # TODO: Set to False in production to disable SQL Logging
-    future=True,
-    pool_size=settings.postgres_pool_size,
-    max_overflow=settings.postgres_max_overflow,
-    pool_pre_ping=True,
-)
+_engine: AsyncEngine | None = None
 
-_session_factory = async_sessionmaker(
-    bind=_engine,
-    autoflush=False,
-    class_=AsyncSession,
-    autocommit=False,
-    expire_on_commit=False,
-)
+_session_factory: async_sessionmaker[AsyncSession] | None = None 
+
+def get_engine() -> AsyncEngine:
+    global _engine
+    if _engine is None:
+        _engine = create_async_engine(
+            settings.postgres_url,
+            echo=settings.environment == "development",  # TODO: Set to False in production to disable SQL Logging
+            future=True,
+            pool_size=settings.postgres_pool_size,
+            max_overflow=settings.postgres_max_overflow,
+            pool_pre_ping=True,
+        )
+    return _engine
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    global _session_factory
+    if _session_factory is None:
+        _session_factory = async_sessionmaker(
+            bind= get_engine(),
+            autoflush=False,
+            class_=AsyncSession,
+            autocommit=False,
+            expire_on_commit=False,
+        )
+    return _session_factory
 
 @asynccontextmanager
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
@@ -66,6 +79,7 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
             # commit happens automatically on exit
     """
 
+    _session_factory = get_session_factory()
     async with _session_factory() as session:
         try:
             yield session
@@ -77,6 +91,8 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
             await session.close()
 
 async def get_db_dependency() -> AsyncGenerator[AsyncSession, None]:
+    _session_factory = get_session_factory()
+
     async with _session_factory() as session:
         try:
             yield session
@@ -89,5 +105,9 @@ async def dispose_engine() -> None:
 
     Call during application shutdown to cleanly close all DB connections.
     """
-    await _engine.dispose()
 
+    global _engine, _session_factory
+    if _engine is not None:
+        await _engine.dispose()
+        _engine = None
+        _session_factory = None

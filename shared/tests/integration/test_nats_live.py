@@ -6,7 +6,7 @@ import pytest_asyncio
 import structlog
 
 from sre_shared.agents.base import BaseAgent
-from sre_shared.messaging.nats_client import NatsClient, build_message
+from sre_shared.messaging.nats_client import NatsClient, build_message, MessageHandler
 from sre_shared.messaging.streams import AGENT_HEARTBEAT_BUCKET
 from sre_shared.messaging.subjects import INCIDENT_DETECTED
 
@@ -30,6 +30,16 @@ class TestKeyValue:
         kv = await raw_js.key_value(AGENT_HEARTBEAT_BUCKET)
         await kv.delete(key)
         assert await nats_client.kv_get(AGENT_HEARTBEAT_BUCKET, key) is None
+
+    async def test_kv_delete_removes_key_and_is_idempotent(self, nats_client):
+        key = unique("kv")
+        await nats_client.kv_put(AGENT_HEARTBEAT_BUCKET, key, b"x")
+
+        await nats_client.kv_delete(AGENT_HEARTBEAT_BUCKET, key)
+        assert await nats_client.kv_get(AGENT_HEARTBEAT_BUCKET, key) is None
+
+        # Deleting an already-absent key is a no-op, not an error.
+        await nats_client.kv_delete(AGENT_HEARTBEAT_BUCKET, unique("absent"))
 
 
 # ------------------------------------------------------------- B2: pub/sub
@@ -93,8 +103,8 @@ class TestPubSub:
 class _StubAgent(BaseAgent):
     agent_type = "stub"
 
-    async def handle_message(self, message) -> None:   # required abstract method
-        pass
+    def subscriptions(self):
+        return {}                    
 
 
 @pytest_asyncio.fixture
@@ -103,7 +113,6 @@ async def stub_agent():
         settings=TEST_NATS_SETTINGS,
         nats_client=NatsClient(TEST_NATS_SETTINGS),
         logger=structlog.get_logger(),
-        input_subject=INCIDENT_DETECTED,
         durable_name=unique("stub"),
         agent_instance_id=unique("stub-1"),
     )

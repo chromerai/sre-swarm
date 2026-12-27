@@ -26,7 +26,7 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Optional
 
 from sqlalchemy import (
     BigInteger,
@@ -57,6 +57,28 @@ class DetectionMode(str, enum.Enum):
     OBSERVABILITY_ONLY = "observability_only"
     FULL = "full"
 
+class IncidentState(str, enum.Enum):
+    DETECTING = "detecting"
+    DIAGNOSING = "diagnosing"
+    PROPOSING_REMEDIATION = "proposing_remediation"
+    PREFLIGHT = "preflight"
+    SAFETY_REVIEW = "safety_review"
+    PENDING_HUMAN_APPROVAL = "pending_human_approval"
+    EXECUTING = "executing"
+    VALIDATING = "validating"
+    RESOLVED = "resolved"
+    ESCALATED = "escalated"
+    CLOSED = "closed"
+
+def _state_enum() -> SQLEnum:
+    return SQLEnum(
+        IncidentState,
+        native_enum=False,
+        length=32,
+        values_callable=lambda e: [m.value for m in e],
+        validate_strings=True,
+    )
+
 class Incident(Base):
     __tablename__ = "incidents"
 
@@ -66,11 +88,11 @@ class Incident(Base):
         default=uuid.uuid4,
     )
 
-    status: Mapped[str] = mapped_column(
-        String,
+    status: Mapped[IncidentState] = mapped_column(
+        _state_enum(),
         nullable=False,
-        default="detecting",
-        comment="Current FSM state - validated upstream by incident_fsm.py. not here"
+        default=IncidentState.DETECTING,
+        comment="Current FSM state - validated upstream by incident_fsm.py not here"
     )
 
     detection_mode: Mapped[DetectionMode] = mapped_column(
@@ -135,10 +157,10 @@ class Incident(Base):
         comment="config_change | live_action"
     )
 
-    verification_result: Mapped[Optional[dict]] = mapped_column(
+    preflight_result: Mapped[Optional[dict]] = mapped_column(
         JSONB,
         nullable=True,
-        comment="{passed, reason, checks_run, warnings} - mirrrors VerificationResult"
+        comment="{passed, reason, checks_run, warnings}"
     )
 
     blast_radius_score: Mapped[Optional[int]] = mapped_column(
@@ -192,13 +214,13 @@ class TimelineEvent(Base):
         nullable=False,
     )
 
-    from_state: Mapped[str] = mapped_column(
-        String,
-        nullable=False,
+    from_state: Mapped[Optional[IncidentState]] = mapped_column(
+        _state_enum(),
+        nullable=True,
     )
 
-    to_state: Mapped[str] = mapped_column(
-        String,
+    to_state: Mapped[IncidentState] = mapped_column(
+        _state_enum(),
         nullable=False
     )
 

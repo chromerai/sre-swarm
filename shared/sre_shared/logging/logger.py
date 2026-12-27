@@ -26,7 +26,9 @@ def configure_logging(settings: Settings | None = None) -> None:
         structlog.stdlib.PositionalArgumentsFormatter(),
     ]
 
-    if settings.log_level.upper() == 'DEBUG' or sys.stdout.isatty():
+    if settings.log_json:
+        renderer = structlog.processors.JSONRenderer()
+    elif not settings.log_json or settings.log_level.upper() == 'DEBUG' or sys.stdout.isatty():
         renderer = structlog.dev.ConsoleRenderer(colors=True)
     else:
         renderer = structlog.processors.JSONRenderer()
