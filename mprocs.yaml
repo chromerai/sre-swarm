@@ -1,5 +1,17 @@
 procs:
-  dashboard-ui:
-    shell: "cd dashboard/frontend && npm run dev"
-  dashboard-api:
-    shell: "cd dashboard/api && uv run uvicorn main:app --reload --port 8000"
+  # dashboard-ui:
+  #   shell: "cd dashboard/frontend && npm run dev"
+  # dashboard-api:
+  #   shell: "cd dashboard/api && uv run uvicorn main:app --reload --port 8000"
+  orchestrator:
+    shell: "cd shared && uv run python ../agents/orchestrator/src/main.py"
+  observer:
+    shell: "cd shared && uv run python ../agents/observer/src/main.py"
+  diagnoser:
+    shell: "cd shared && uv run python ../agents/diagnoser/src/main.py"
+  remediator:
+    shell: "cd shared && uv run python ../agents/remediator/src/main.py"
+  safety:
+    shell: "cd shared && uv run python ../agents/safety/src/main.py"
+  learner:
+    shell: "cd shared && uv run python ../agents/learner/src/main.py"
