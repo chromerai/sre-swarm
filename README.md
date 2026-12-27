@@ -140,8 +140,26 @@ cd shared && uv run python ../scripts/run_fake_incident.py
 `POSTGRES_URL` is assembled from the individual Postgres settings and does not
 need to be set manually.
 
-Useful companion targets: `make status` to inspect the containers, `make init`
-to (re)apply the NATS stream and KV configuration, and `make down` to stop them.
+---
+
+## Makefile commands
+
+| Command | Description |
+|---|---|
+| `make dev` | Start Postgres and NATS and confirm they are ready. |
+| `make up` | Start the local Postgres and NATS containers and wait until healthy. |
+| `make down` | Stop and remove the local Postgres and NATS containers. |
+| `make clean` | Stop the containers and delete their volumes, resetting local data. |
+| `make status` | Show the status of the Docker Compose services. |
+| `make logs` | Follow the Docker Compose service logs. |
+| `make prune` | Remove all unused Docker images, containers, and volumes. |
+| `make init` | Create or update the NATS JetStream streams and heartbeat KV bucket (idempotent). |
+| `make test-unit` | Run shared unit tests and per-agent skeleton tests. |
+| `make test-integration` | Start `nats-test` and run the integration tests. |
+| `make test` | Run `test-unit` followed by `test-integration`. |
+| `make test-report` | Run the full suite and generate a self-contained `test_report.html`. |
+| `make test-stop` | Stop the `nats-test` service started for integration tests. |
+
 `make init` is safe to run repeatedly.
 
 ---
@@ -155,6 +173,17 @@ test` runs both.
 
 ---
 
+## Verification
+
+Phase 1 was verified on 27 December 2026 with 202 unit tests (187 shared + 15
+agent skeleton), 44 integration tests, and the live six-agent happy-path
+smoke.
+
+See [Verification](docs/verification.md) for the full test report and smoke
+output screenshots.
+
+---
+
 ## Documentation
 
 - [Overview](docs/overview.md)
@@ -162,6 +191,7 @@ test` runs both.
 - [Development](docs/development.md)
 - [Agent reference](docs/agents/README.md)
 - [Configuration](docs/reference/configuration.md)
+- [Verification](docs/verification.md)
 
 ---
 
