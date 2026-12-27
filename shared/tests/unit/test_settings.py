@@ -14,13 +14,13 @@ from sre_shared.config.settings import Settings, get_settings
 
 class TestDefaults:
     """
-    Settings should be fully constructible with zero env vars set, using sensible dev-friendly defaults.
+    Settings should be fully constructible with zero env vars set
     """
 
     def test_constructs_with_no_env_vars(self, monkeypatch):
         monkeypatch.setitem(Settings.model_config, "env_file", None)
         for var in (
-            "ENVIRONMENT", "LOG_LEVEL", 
+            "ENVIRONMENT", "LOG_LEVEL", "LOG_JSON",
             "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB",
             "POSTGRES_HOST", "POSTGRES_PORT",
             "NATS_URL",
