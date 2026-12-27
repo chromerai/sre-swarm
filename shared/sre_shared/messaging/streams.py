@@ -18,8 +18,9 @@ OPS_STREAM = StreamConfig(
     name="OPS",
     subjects=[
         "sre.diagnosis.*", "sre.remediation.*",
-        "sre.verification.*", "sre.approval.*", 
-        "sre.execution.*", "sre.safety.*"
+        "sre.preflight.*", "sre.approval.*", 
+        "sre.execution.*", "sre.safety.*",
+        "sre.validation.*"
     ],
     max_age=NINETY_DAYS,
     retention=RetentionPolicy.LIMITS,

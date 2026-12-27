@@ -22,8 +22,8 @@ TestInit
 
 TestEnsureConnectedGuard
     Acts as a gatekeeper suite, ensuring every public operation (publish,
-    subscribe, request) rejects calls when the client is disconnected or has
-    lost its connection.
+    subscribe, request, KV operations) rejects calls when the client is
+    disconnected or has lost its connection.
 
 TestConnect
     Validates successful connection state setup, proper forwarding of
@@ -36,8 +36,8 @@ TestClose
 
 TestPublish
     Exercises the publish retry policy with exponential backoff, serialization
-    of AgentMessage payloads, and boundary cases like zero retries or exhausted
-    attempts.
+    of AgentMessage payloads, Nats-Msg-Id headers, duplicate-ack logging, and
+    boundary cases like zero retries or exhausted attempts.
 
 TestSubscribe
     Confirms that consumer registration passes the correct JetStream
@@ -48,6 +48,10 @@ TestOnMessage
     Defines the message-processing contract: valid messages are acked after
     handler success, handler failures trigger naks, malformed or schema-invalid
     payloads are terminated, and contextvars are always cleaned up.
+
+TestKeyValueStore
+    Covers KV put/get/delete handle delegation, idempotent missing/deleted
+    handling, and unexpected error propagation.
 
 TestRequest
     Tests the request-reply pattern: successful round-trip parsing, timeout and
@@ -60,8 +64,9 @@ TestReplayFrom
 
 TestConnectionCallbacks
     Validates the client's event-handler hooks: quiet intentional shutdowns,
-    noisy unexpected closures, and non-raising logging-only callbacks for
-    disconnects, reconnects, and errors.
+    noisy unexpected closures, connection-lost callback invocation/failure
+    handling, and non-raising logging-only callbacks for disconnects,
+    reconnects, and errors.
 
 TestBuildMessage
     Pure-function suite verifying that build_message() mints fresh identities,
@@ -79,6 +84,7 @@ import pytest
 from pytest_mock import MockerFixture
 from nats.js.api import AckPolicy, DeliverPolicy
 from nats.errors import TimeoutError as NatsTimeoutError
+from nats.js.errors import KeyDeletedError, KeyNotFoundError
 
 from sre_shared.config.settings import Settings
 from sre_shared.messaging.nats_client import NatsClient, build_message
@@ -117,10 +123,17 @@ def client(settings:Settings) -> NatsClient:
     return NatsClient(settings=settings)
 
 @pytest.fixture
-def mock_js(mocker: MockerFixture):
+def publish_ack(mocker: MockerFixture):
+    """Fake JetStream publish ack with duplicate=False."""
+    ack = mocker.MagicMock()
+    ack.duplicate = False
+    return ack
+
+@pytest.fixture
+def mock_js(mocker: MockerFixture, publish_ack):
     """Fake JetStream context. publish/subscribe are awaited -> AsyncMock."""
     js = mocker.MagicMock()
-    js.publish = mocker.AsyncMock()
+    js.publish = mocker.AsyncMock(return_value=publish_ack)
     js.subscribe = mocker.AsyncMock()
     js.create_key_value = mocker.AsyncMock()
     js.key_value = mocker.AsyncMock()
@@ -162,6 +175,7 @@ def mock_kv(mocker: MockerFixture):
     kv = mocker.MagicMock()
     kv.put = mocker.AsyncMock()
     kv.get = mocker.AsyncMock()
+    kv.delete = mocker.AsyncMock()
     return kv
 
 
@@ -175,6 +189,7 @@ class TestInit:
         assert client._nc is None
         assert client._js is None
         assert client._closing is False
+        assert client._connection_lost_cb is None
 
 class TestEnsureConnectionGuard:
     async def test_publish_before_connect_raises(self, client, agent_message):
@@ -189,6 +204,18 @@ class TestEnsureConnectionGuard:
     async def test_request_before_connect_raises(self, client, agent_message):
         with pytest.raises(RuntimeError, match="connect"):
             await client.request(SUBJECT, agent_message, timeout=1.0)
+
+    async def test_kv_put_before_connect_raises(self, client):
+        with pytest.raises(RuntimeError, match="connect"):
+            await client.kv_put("agent_heartbeats", "diagnoser-1", b'{"status": "ok"}')
+
+    async def test_kv_get_before_connect_raises(self, client):
+        with pytest.raises(RuntimeError, match="connect"):
+            await client.kv_get("agent_heartbeats", "diagnoser-1")
+
+    async def test_kv_delete_before_connect_raises(self, client):
+        with pytest.raises(RuntimeError, match="connect"):
+            await client.kv_delete("agent_heartbeats", "diagnoser-1")
     
     async def test_publish_after_connection_lost_raises(self, connected_client, mock_nc, mock_js, agent_message):
         mock_nc.is_connected = False
@@ -211,7 +238,7 @@ class TestConnect:
         assert client._js is mock_js
         mock_nc.jetstream.assert_called_once()
     
-    async def test_connect_pases_settings_and_callbacks(self, client, mock_nc, settings: Settings, mocker:MockerFixture):
+    async def test_connect_passes_settings_and_callbacks(self, client, mock_nc, settings: Settings, mocker:MockerFixture):
         mock_connect = mocker.patch("nats.connect", new=mocker.AsyncMock(return_value=mock_nc))
 
         await client.connect()
@@ -220,6 +247,7 @@ class TestConnect:
         assert mock_connect.call_args.args[0] == settings.nats_url
         assert mock_connect.call_args.kwargs["max_reconnect_attempts"] == settings.nats_max_reconnect_attempts
         assert mock_connect.call_args.kwargs["reconnect_time_wait"] == settings.nats_reconnect_time_wait
+        assert mock_connect.call_args.kwargs["drain_timeout"] == settings.nats_drain_timeout_seconds
         assert mock_connect.call_args.kwargs["error_cb"] == client._on_error
         assert mock_connect.call_args.kwargs["disconnected_cb"] == client._on_disconnect
         assert mock_connect.call_args.kwargs["reconnected_cb"] == client._on_reconnect
@@ -275,6 +303,41 @@ class TestPublish:
         mock_js.publish.assert_awaited_once()
         assert mock_js.publish.call_args.kwargs["subject"] == SUBJECT
         assert mock_js.publish.call_args.kwargs["payload"] == agent_message.model_dump_json().encode("utf-8")
+        assert mock_js.publish.call_args.kwargs["headers"] == {"Nats-Msg-Id": str(agent_message.id)}
+
+    async def test_publish_logs_warning_when_ack_is_duplicate(
+            self,
+            connected_client: NatsClient,
+            mock_js,
+            agent_message: AgentMessage,
+            publish_ack,
+            mocker: MockerFixture,
+    ):
+        publish_ack.duplicate = True
+        mock_logger = mocker.patch("sre_shared.messaging.nats_client.logger")
+
+        await connected_client.publish(SUBJECT, agent_message)
+
+        mock_logger.warning.assert_called_once_with(
+            "publish_deduplicated",
+            subject=SUBJECT,
+            message_id=str(agent_message.id),
+        )
+
+    async def test_publish_does_not_warn_for_new_ack(
+            self,
+            connected_client: NatsClient,
+            mock_js,
+            agent_message: AgentMessage,
+            publish_ack,
+            mocker: MockerFixture,
+    ):
+        publish_ack.duplicate = False
+        mock_logger = mocker.patch("sre_shared.messaging.nats_client.logger")
+
+        await connected_client.publish(SUBJECT, agent_message)
+
+        mock_logger.warning.assert_not_called()
     
     async def test_publish_retries_with_exponential_backoffs(
             self,
@@ -282,9 +345,10 @@ class TestPublish:
             mock_js,
             agent_message:AgentMessage,
             settings:Settings,
+            publish_ack,
             mocker:MockerFixture,
     ):
-        mock_js.publish.side_effect = [OSError("boom"), OSError("boom"), None]
+        mock_js.publish.side_effect = [OSError("boom"), OSError("boom"), publish_ack]
         mock_sleep = mocker.patch("asyncio.sleep", new=mocker.AsyncMock())
         await connected_client.publish(SUBJECT, agent_message)
 
@@ -417,6 +481,31 @@ class TestOnMessage:
         msg.nak.assert_awaited_once()
         msg.ack.assert_not_awaited()
         msg.term.assert_not_awaited()
+
+    async def test_handler_failure_logs_exc_info(
+            self,
+            connected_client,
+            mock_js,
+            agent_message,
+            mocker: MockerFixture,
+            make_msg,
+    ):
+        handler = mocker.AsyncMock(side_effect=ValueError("boom"))
+        mock_logger = mocker.patch("sre_shared.messaging.nats_client.logger")
+        await connected_client.subscribe(SUBJECT, handler)
+        cb = mock_js.subscribe.call_args.kwargs["cb"]
+        msg = make_msg(agent_message.model_dump_json().encode("utf-8"))
+
+        await cb(msg)
+
+        mock_logger.error.assert_called_once()
+        call = mock_logger.error.call_args
+        assert call.args[0] == "handler_failed"
+        assert call.kwargs["subject"] == SUBJECT
+        assert call.kwargs["incident_id"] == str(agent_message.incident_id)
+        assert call.kwargs["correlation_id"] == str(agent_message.correlation_id)
+        assert call.kwargs["error"] == "boom"
+        assert call.kwargs["exc_info"] is True
     
     async def test_malformed_json_is_terminated(
             self,
@@ -536,8 +625,6 @@ class TestKeyValueStore:
     async def test_kv_get_returns_none_on_missing_or_deleted(
         self, connected_client, mock_js, mock_kv, mocker: MockerFixture
     ):
-        from nats.js.errors import KeyNotFoundError, KeyDeletedError
-        
         mock_js.key_value = mocker.AsyncMock(return_value=mock_kv)
         
         # Test KeyNotFoundError
@@ -547,6 +634,46 @@ class TestKeyValueStore:
         # Test KeyDeletedError
         mock_kv.get = mocker.AsyncMock(side_effect=KeyDeletedError)
         assert await connected_client.kv_get("agent_heartbeats", "deleted") is None
+
+    async def test_kv_delete_calls_delete_on_handle(
+        self, connected_client, mock_js, mock_kv, mocker: MockerFixture
+    ):
+        mock_js.key_value = mocker.AsyncMock(return_value=mock_kv)
+        mock_logger = mocker.patch("sre_shared.messaging.nats_client.logger")
+
+        await connected_client.kv_delete("agent_heartbeats", "diagnoser-1")
+
+        mock_js.key_value.assert_awaited_once_with("agent_heartbeats")
+        mock_kv.delete.assert_awaited_once_with("diagnoser-1")
+        mock_logger.info.assert_called_once_with(
+            "kv_deleted",
+            bucket="agent_heartbeats",
+            key="diagnoser-1",
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [KeyNotFoundError, KeyDeletedError],
+        ids=["missing", "deleted"],
+    )
+    async def test_kv_delete_ignores_missing_or_deleted_key(
+        self, connected_client, mock_js, mock_kv, mocker: MockerFixture, error
+    ):
+        mock_js.key_value = mocker.AsyncMock(return_value=mock_kv)
+        mock_kv.delete = mocker.AsyncMock(side_effect=error)
+
+        await connected_client.kv_delete("agent_heartbeats", "diagnoser-1")
+
+        mock_kv.delete.assert_awaited_once_with("diagnoser-1")
+
+    async def test_kv_delete_propagates_unexpected_error(
+        self, connected_client, mock_js, mock_kv, mocker: MockerFixture
+    ):
+        mock_js.key_value = mocker.AsyncMock(return_value=mock_kv)
+        mock_kv.delete = mocker.AsyncMock(side_effect=RuntimeError("boom"))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            await connected_client.kv_delete("agent_heartbeats", "diagnoser-1")
 
 # ========================================================================================== #
 # request() - request-reply                                                                  #
@@ -643,10 +770,13 @@ class TestConnectionCallbacks:
             mocker: MockerFixture
     ):
         client._closing = True
+        callback = mocker.MagicMock()
+        client.set_connection_lost_callback(callback)
         mock_logger = mocker.patch("sre_shared.messaging.nats_client.logger")
         await client._on_close()
 
         mock_logger.error.assert_not_called()
+        callback.assert_not_called()
     
     async def test_on_close_unexpected_logs_error(
             self,
@@ -658,6 +788,46 @@ class TestConnectionCallbacks:
         await client._on_close()
 
         mock_logger.error.assert_called_once_with("nats_connection_closed_unexpectedly")
+
+    async def test_on_close_unexpected_invokes_connection_lost_callback(
+            self,
+            client,
+            mocker: MockerFixture
+    ):
+        callback = mocker.MagicMock()
+        client.set_connection_lost_callback(callback)
+
+        await client._on_close()
+
+        callback.assert_called_once_with()
+
+    async def test_on_close_callback_failure_is_logged_and_swallowed(
+            self,
+            client,
+            mocker: MockerFixture
+    ):
+        callback = mocker.MagicMock(side_effect=RuntimeError("boom"))
+        client.set_connection_lost_callback(callback)
+        mock_logger = mocker.patch("sre_shared.messaging.nats_client.logger")
+
+        await client._on_close()
+
+        assert mock_logger.error.call_count == 2
+        mock_logger.error.assert_any_call("nats_connection_closed_unexpectedly")
+        mock_logger.error.assert_any_call("connection_lost_callback_failed", exc_info=True)
+
+    def test_set_connection_lost_callback_stores_and_clears(
+            self,
+            client,
+            mocker: MockerFixture
+    ):
+        callback = mocker.MagicMock()
+
+        client.set_connection_lost_callback(callback)
+        assert client._connection_lost_cb is callback
+
+        client.set_connection_lost_callback(None)
+        assert client._connection_lost_cb is None
     
     async def test_log_only_callbacks_do_not_raise(
             self,
