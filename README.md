@@ -13,8 +13,8 @@ JetStream, PostgreSQL, and production SRE patterns.
 
 ## Status
 
-**Active development — currently in Phase 1, building the shared foundation.
-No agents run yet.**
+**Active development — Phase 1 agent harness is complete and verified;**
+**Next - Phase 2(FSM + real agent logic).**
 
 ### Implemented
 
@@ -23,14 +23,18 @@ No agents run yet.**
 | Local development infrastructure (Postgres 16 + NATS JetStream) | Complete |
 | NATS streams + `agent_heartbeats` KV bucket (`make init`) | Verified, idempotent |
 | `sre_shared` messaging (message envelope, NATS client, subjects, streams) | Implemented, unit tested |
-| `sre_shared` database layer (six models, async sessions, Alembic migrations) | Implemented, model-definition tests |
+| `sre_shared` database layer (six models, async sessions, Alembic migrations) | Implemented, model + DB tests |
 | `sre_shared` configuration and logging | Implemented, unit tested |
-| `BaseAgent` shared lifecycle (connect, subscribe, publish, heartbeat, shutdown) | Implemented, unit tested |
+| `BaseAgent` lifecycle + shared `run_agent()` runner | Implemented, unit + integration tested |
+| Six Phase 1 skeleton agents (`agents/<name>/src/`) | Implemented, skeleton tested |
+| DB-backed happy-path Orchestrator skeleton | Implemented; Phase 2 FSM guards pending |
+| `scripts/run_fake_incident.py` live happy-path smoke | Passed end-to-end against all six agents |
 
 ### Not yet implemented
 
-- The six agents
-- End-to-end incident flow
+- Phase 2 FSM, guards, idempotent transitions and per-incident serialization
+  (including the known Orchestrator remediation/preflight ordering race)
+- Real agent logic and runbook engine
 - Kubernetes integration
 - LLM-based diagnosis
 - Dashboard
@@ -46,23 +50,25 @@ The intended agent flow is hub-and-spoke through the Orchestrator:
 Observer ──INCIDENT_DETECTED──▶ Orchestrator
                                   ├─ DIAGNOSIS_REQUESTED ──▶ Diagnoser
                                   │      ◀─ DIAGNOSIS_COMPLETE
-                                  ├─ REMEDIATION_REQUESTED ──▶ Remediator (plan + verify)
-                                  │      ◀─ REMEDIATION_READY / VERIFICATION_PASSED
+                                  ├─ REMEDIATION_REQUESTED ──▶ Remediator (plan + preflight)
+                                  │      ◀─ REMEDIATION_READY / PREFLIGHT_PASSED
                                   ├─ SAFETY_REVIEW_REQUESTED ──▶ Safety
                                   │      ◀─ SAFETY_REVIEW_PASSED
                                   ├─ EXECUTION_REQUESTED ──▶ Remediator (execute)
                                   │      ◀─ EXECUTION_COMPLETE
+                                  ├─ VALIDATION_REQUESTED ──▶ Remediator (validate)
+                                  │      ◀─ VALIDATION_PASSED
                                   └─ resolved ──INCIDENT_RESOLVED──▶ Learner
+                                         ◀─ LEARNING_RECORDED (Orchestrator closes)
 ```
 
 Agents do not hand off directly to one another. The Orchestrator dispatches
 each command and receives every result. Diagnoser also queries Learner during
 diagnosis, and Learner consumes resolved incidents asynchronously.
 
-Agents are intended to communicate over NATS, with incident state stored in
-Postgres. The target design enforces verify-before-execute: an incident cannot
-reach execution without a passed verification and an approval decision. This is
-the design direction, not current behavior.
+Agents communicate over NATS, with incident state stored in Postgres. The
+target design enforces preflight/verification before execution and gates risky
+actions on approval; Phase 1 implements the happy-path skeleton only.
 
 ---
 
@@ -88,16 +94,19 @@ the design direction, not current behavior.
 ## Repository layout
 
 ```
-agents/<name>/src/            agent packages (skeletons only)
+agents/<name>/src/            Phase 1 agent skeletons
+agents/<name>/tests/          agent skeleton tests
 shared/sre_shared/
   agents/base.py              BaseAgent lifecycle (implemented)
+  agents/runner.py            shared run_agent() runner (implemented)
   config/settings.py          environment-driven settings (implemented)
   db/                         models, sessions, Alembic migrations (implemented)
   logging/                    structlog setup (implemented)
   messaging/                  message envelope, NATS client, subjects, streams (implemented)
-shared/tests/                 unit tests for the shared package
+shared/tests/                 shared unit + integration tests
 infra/docker-compose.yml      local Postgres + NATS
 scripts/init_nats.py          NATS setup script
+scripts/run_fake_incident.py  Phase 1 happy-path smoke verifier
 docs/                         reader-facing documentation
 ```
 
@@ -105,10 +114,11 @@ docs/                         reader-facing documentation
 
 ## Getting started
 
-Prerequisites: Docker, Python 3.12, and uv.
+Prerequisites: Docker, Python 3.12, and uv (plus `mprocs` to run all agents in
+one terminal).
 
 ```bash
-cp .env.example .env          # then set POSTGRES_PASSWORD
+cp .env.example .env          # adjust POSTGRES_PASSWORD if needed
 cd shared
 uv sync
 cd ..
@@ -116,7 +126,15 @@ source shared/.venv/bin/activate
 
 make dev                      # start Postgres + NATS
 make init                     # create JetStream streams + heartbeat KV bucket
-pytest -v                     # run the shared package tests
+make test-unit                # shared unit tests + agent skeleton tests
+make test                     # unit + integration (starts nats-test; needs Docker)
+```
+
+To run the Phase 1 happy path, start all six agents with `mprocs` from the
+repository root, then in another terminal:
+
+```bash
+cd shared && uv run python ../scripts/run_fake_incident.py
 ```
 
 `POSTGRES_URL` is assembled from the individual Postgres settings and does not
@@ -130,15 +148,10 @@ to (re)apply the NATS stream and KV configuration, and `make down` to stop them.
 
 ## Testing
 
-The shared package test suite covers messaging, configuration, model
-definitions, and the `BaseAgent` lifecycle. Run it from the repository root with
-the `shared/.venv` environment active:
-
-```bash
-pytest -v
-```
-
-`make test` runs the same suite.
+`make test-unit` runs the shared unit tests and the per-agent skeleton tests.
+`make test-integration` runs the DB, live NATS, and real-agent runner tests
+against the separate `nats-test` server and `sre_agent_test` database. `make
+test` runs both.
 
 ---
 
@@ -155,5 +168,5 @@ pytest -v
 ## About
 
 A solo learning project built incrementally: infrastructure and tests land
-before agent logic. The current focus is the shared foundation that every agent
-will use.
+before agent logic. Phase 1 is complete; Phase 2 focuses on the FSM and real
+agent logic.

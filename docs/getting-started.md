@@ -1,18 +1,19 @@
 # Getting started
 
-This guide covers the current scope of the repository: the `sre_shared` package
-and its local development dependencies. No agents run yet.
+This guide covers the current Phase 1 scope: the `sre_shared` package, the six
+Phase 1 skeleton agents, and the local happy-path smoke check.
 
 ## Prerequisites
 
 - Docker
 - Python 3.12
 - uv
+- `mprocs` (optional, for running all six agents in one terminal)
 
 ## Setup
 
 1. Create a local environment file from the template and set the Postgres
-   password:
+   password if you want a different local value:
 
    ```bash
    cp .env.example .env
@@ -34,8 +35,8 @@ and its local development dependencies. No agents run yet.
    make dev
    ```
 
-   Confirm the containers are running with `make status`, and stop them with
-   `make down`.
+   `make dev` starts the Docker dependencies only. Confirm the containers are
+   running with `make status`, and stop them with `make down`.
 
 4. Initialize NATS JetStream streams and the heartbeat KV bucket:
 
@@ -46,13 +47,37 @@ and its local development dependencies. No agents run yet.
    This creates the `INCIDENTS`, `OPS`, `LEARNING`, and `AGENTS` streams plus
    the `agent_heartbeats` KV bucket. It is idempotent and safe to re-run.
 
-5. Run the shared package tests:
+5. Run the tests:
 
    ```bash
-   pytest -v
+   make test-unit
    ```
 
-   `make test` runs the same command.
+   `make test-unit` runs the shared unit tests and the per-agent skeleton
+   tests. `make test` also runs the integration suite (it needs Docker because
+   it starts the separate `nats-test` server and uses the `sre_agent_test`
+   Postgres database). See [Development](development.md) for the individual
+   test commands.
+
+## Running the Phase 1 happy path
+
+Start all six skeleton agents locally from the repository root:
+
+```bash
+mprocs
+```
+
+In another terminal (with the shared environment active), run the smoke
+script:
+
+```bash
+cd shared && uv run python ../scripts/run_fake_incident.py
+```
+
+With all six agents running, it publishes one `INCIDENT_DETECTED` message and
+checks that the incident reaches `closed`, retains one `incident_id` and
+`correlation_id` across every hop, persists the expected timeline transitions,
+and writes healthy heartbeat entries for all six agents.
 
 ## Configuration
 
@@ -68,4 +93,4 @@ by the application.
 `make init` must run after `make dev` and before starting any agent. It creates
 the four configured JetStream streams and the heartbeat key-value bucket, and
 is idempotent: re-running it updates the streams and leaves an existing KV
-bucket as-is. No agents are implemented yet.
+bucket as-is.
