@@ -12,12 +12,13 @@ from datetime import datetime
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, StatementError
 
 from sre_shared.db.models import (
     AuditLog,
     DetectionMode,
     Incident,
+    IncidentState,
     RemediationState,
     TimelineEvent
 )
@@ -38,18 +39,11 @@ class TestIncidentPersistence:
         await db_session.flush()
 
         assert type(inc.id) is uuid.UUID
-        assert inc.status == "detecting"
+        assert inc.status == IncidentState.DETECTING
         assert isinstance(inc.detected_at, datetime)
         assert isinstance(inc.updated_at, datetime)
         assert inc.resolved_at is None
         assert inc.closed_at is None
-
-    # --- nullability ---
-
-    async def test_missing_detection_mode_rejected(self, db_session):
-        db_session.add(Incident(status="testing"))
-        with pytest.raises(IntegrityError):
-            await db_session.flush()
 
     # --- diagnosis_confidence CheckConstraint (0-100) ---
 
@@ -90,14 +84,62 @@ class TestIncidentPersistence:
         assert ">= 0" in rows[name]
         assert "<= 100" in rows[name]
 
+    async def test_missing_detection_mode_rejected(self, db_session):
+        db_session.add(Incident())
+        with pytest.raises(IntegrityError):
+            await db_session.flush()
+
+
+# ---------------------------------------------------------------------------
+# State enum storage: lowercase values in the DB, nullable from_state
+# ---------------------------------------------------------------------------
+
+class TestStateEnumStorage:
+
+    async def test_state_enum_stored_as_lowercase_value(self, db_session):
+        inc = Incident(detection_mode=DetectionMode.FULL)
+        db_session.add(inc)
+        await db_session.flush()
+
+        event = TimelineEvent(
+            incident_id=inc.id,
+            from_state=None,                    # creation event
+            to_state=IncidentState.DETECTING,
+            agent_type="orchestrator",
+            agent_instance_id="orchestrator-1",
+        )
+        db_session.add(event)
+        await db_session.flush()
+
+        # Raw SQL bypasses the ORM's enum conversion
+        status = (await db_session.execute(
+            text("SELECT status FROM incidents WHERE id = :id"),
+            {"id": inc.id},
+        )).scalar_one()
+        row = (await db_session.execute(
+            text("SELECT from_state, to_state FROM timeline_events WHERE id = :id"),
+            {"id": event.id},
+        )).one()
+
+        assert status == "detecting"      # value, not name ("DETECTING")
+        assert row.from_state is None
+        assert row.to_state == "detecting"
+
+    async def test_invalid_state_string_rejected_on_write(self, db_session):
+        db_session.add(
+            Incident(detection_mode=DetectionMode.FULL, status="not_a_state")
+        )
+        with pytest.raises(StatementError, match="not_a_state"):
+            await db_session.flush()
+
 # ---------------------------------------------------------------------------
 # Foreign keys: child tables -> incidents.id
 # ---------------------------------------------------------------------------
 
 _REQUIRED_FIELDS = {
     TimelineEvent: dict(
-        from_state="detecting",
-        to_state="diagnosing",
+        from_state=IncidentState.DETECTING,
+        to_state=IncidentState.DIAGNOSING,
         agent_type="orchestrator",
         agent_instance_id="orchestrator-1",
     ),

@@ -80,7 +80,7 @@ class TestIncidentModel:
             "resolved_at", "updated_at", "closed_at",
             "diagnosis", "diagnosis_confidence", "raw_event",
             "proposed_action", "action_type",
-            "verification_result", "blast_radius_score",
+            "preflight_result", "blast_radius_score",
             "root_cause_service", "root_cause_category",
             "operator_decision", "resolution_summary", "postmortem",
         })
