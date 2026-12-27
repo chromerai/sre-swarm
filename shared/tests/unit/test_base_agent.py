@@ -43,20 +43,19 @@ TestHeartbeatLoop
     requirement that one channel failing does not stop the other.
 ====================================================================
 """
+from __future__ import annotations
 
 import asyncio
 import json
 import socket
-from datetime import datetime, timezone
 from uuid import uuid4
-from typing import AsyncIterator
 
 import pytest
 from pytest_mock import MockerFixture
 
 from sre_shared.agents.base import BaseAgent, AGENT_HEARTBEAT_BUCKET
 from sre_shared.config.settings import Settings
-from sre_shared.messaging.nats_client import NatsClient, build_message
+from sre_shared.messaging.nats_client import NatsClient, build_message, MessageHandler
 from sre_shared.messaging.schema import AgentMessage, HEARTBEAT_TYPE
 from sre_shared.messaging.subjects import AGENT_HEARTBEAT
 
@@ -75,8 +74,19 @@ class _TestAgent(BaseAgent):
         super().__init__(*args, **kwargs)
         self.received: list[AgentMessage] = []
 
-    async def handle_message(self, message: AgentMessage) -> None:
+    def subscriptions(self)-> dict[str, MessageHandler]:                    # new: the only abstract method
+        return {INPUT_SUBJECT: self.handle_message}
+
+    async def handle_message(self, message: AgentMessage) -> None:   # now an ordinary method
         self.received.append(message)
+
+
+async def _until(predicate, timeout=1.0):         # new helper
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not met in time")
+        await asyncio.sleep(0.005)
 
 # ================================================================== #
 # Fixtures and helpers                                               #
@@ -98,36 +108,36 @@ def mock_nats_client(mocker: MockerFixture) -> NatsClient:
     nc.publish = mocker.AsyncMock()
     nc.kv_put = mocker.AsyncMock()
     nc.kv_get = mocker.AsyncMock()
+    nc.kv_delete = mocker.AsyncMock()
     return nc
 
 @pytest.fixture
 def mock_logger(mocker: MockerFixture):
     logger = mocker.MagicMock()
+    logger.bind.return_value = logger
     return logger
 
 @pytest.fixture
-def agent(settings, mock_nats_client, mock_logger) -> _TestAgent:
-    return _TestAgent(
+async def agent(settings, mock_nats_client, mock_logger):
+    a =  _TestAgent(
         settings=settings,
         nats_client=mock_nats_client,
         logger=mock_logger,
-        input_subject=INPUT_SUBJECT,
         durable_name=DURABLE_NAME,
         agent_instance_id="test-agent-1",
     )
 
+    yield a
+    try:
+        await a.stop()
+    except Exception:
+        pass
+
 @pytest.fixture
-async def started_agent(agent: _TestAgent) -> AsyncIterator[_TestAgent]:
+async def started_agent(agent: _TestAgent):
 
     await agent.start()
     yield agent
-
-    if agent._heartbeat_task is not None and not agent._heartbeat_task.done():
-        agent._heartbeat_task.cancel()
-        try:
-            await agent._heartbeat_task
-        except asyncio.CancelledError:
-            pass
 
 @pytest.fixture
 def agent_message() -> AgentMessage:
@@ -150,7 +160,6 @@ class TestConstruction:
             settings=settings,
             nats_client=mock_nats_client,
             logger=mock_logger,
-            input_subject=INPUT_SUBJECT,
             durable_name=DURABLE_NAME,
             agent_instance_id="explicit-id-1",
         )
@@ -158,11 +167,13 @@ class TestConstruction:
         assert t.settings is settings
         assert t.nats_client is mock_nats_client
         assert t.logger is mock_logger
-        assert t.input_subject == INPUT_SUBJECT
         assert t.durable_name == DURABLE_NAME
         assert t.agent_instance_id == "explicit-id-1"
         assert t._running is False
-        assert t._heartbeat_task is None
+        assert t._tasks == {}
+        mock_logger.bind.assert_called_once_with(
+            agent_type="test-agent", agent_instance_id="explicit-id-1"
+        )
 
     def test_agent_instance_id_falls_back_to_type_and_hostname(
             self, settings, mock_nats_client, mock_logger
@@ -171,7 +182,6 @@ class TestConstruction:
             settings=settings,
             nats_client=mock_nats_client,
             logger=mock_logger,
-            input_subject=INPUT_SUBJECT,
             durable_name=DURABLE_NAME,
             # agent_instance_id="explicit-id-1",
         )
@@ -185,7 +195,6 @@ class TestConstruction:
                 settings=settings,
                 nats_client=mock_nats_client,
                 logger=mock_logger,
-                input_subject=INPUT_SUBJECT,
                 durable_name=DURABLE_NAME,
                 agent_instance_id="pod-diagnoser-7213Df",
             )
@@ -205,12 +214,11 @@ class TestAbstractEnforcement:
                 settings=settings,
                 nats_client=mock_nats_client,
                 logger=mock_logger,
-                input_subject=INPUT_SUBJECT,
                 durable_name=DURABLE_NAME,
                 agent_instance_id="base-agent-1"
             )
 
-    def test_subclass_missing_handle_message_cannot_instantiate(
+    def test_subclass_missing_subscriptions_cannot_instantiate(
                 self, settings, mock_nats_client, mock_logger
         ):
             class _Incomplete(BaseAgent):
@@ -221,10 +229,67 @@ class TestAbstractEnforcement:
                     settings=settings,
                     nats_client=mock_nats_client,
                     logger=mock_logger,
-                    input_subject=INPUT_SUBJECT,
                     durable_name=DURABLE_NAME,
                     agent_instance_id="base-agent-1"
                 )
+
+    def test_durable_name_is_derived_per_subject(self, settings, mock_nats_client, mock_logger):
+        t = _TestAgent(settings=settings, nats_client=mock_nats_client, logger=mock_logger,
+                    durable_name=DURABLE_NAME, agent_instance_id="a-1")
+        assert t._durable_for("sre.diagnosis.complete") == f"{DURABLE_NAME}_sre_diagnosis_complete"
+
+    def test_on_start_and_on_stop_are_optional(self, settings, mock_nats_client, mock_logger):
+        class _Minimal(BaseAgent):
+            agent_type = "minimal"
+
+            def subscriptions(self):
+                return {}
+        
+        _Minimal(settings=settings, nats_client=mock_nats_client, logger=mock_logger,
+                durable_name=DURABLE_NAME, agent_instance_id="m-1")
+
+
+# ================================================================== #
+# Spawn                                                              #
+# ================================================================== #
+
+class TestSpawnAndFailure:
+    async def test_critical_task_crash_marks_agent_failed(self, agent, mock_logger):
+        async def boom():
+            raise RuntimeError("detector exploded")
+        agent.spawn(boom(), name="bg")
+        await asyncio.wait_for(agent.failed.wait(), 1)
+        assert agent.failure_reason == "task bg died"
+        assert "background_task_died" in [c.args[0] for c in mock_logger.error.call_args_list]
+
+    async def test_critical_task_returning_normally_also_fails_the_agent(self, agent):
+        async def returns():
+            return None
+        agent.spawn(returns(), name="loop")
+        await asyncio.wait_for(agent.failed.wait(), 1)
+        assert agent.failure_reason == "task loop died"
+
+    async def test_non_critical_task_death_degrades_instead_of_failing(self, agent):
+        async def boom():
+            raise RuntimeError("x")
+        agent.spawn(boom(), name="bg", critical=False)
+        await _until(lambda: "bg" in agent._degraded)
+        assert not agent.failed.is_set()
+
+    async def test_normal_stop_does_not_flag_failure(self, started_agent):
+        await started_agent.stop()
+        assert not started_agent.failed.is_set()
+        assert started_agent._degraded == set()
+
+    async def test_duplicate_live_task_name_is_rejected(self, agent):
+        agent.spawn(asyncio.sleep(60), name="bg", critical=False)
+        with pytest.raises(ValueError, match="already in use"):
+            agent.spawn(asyncio.sleep(60), name="bg", critical=False)
+
+    async def test_mark_failed_first_reason_wins(self, agent):
+        agent.mark_failed("first")
+        agent.mark_failed("second")
+        assert agent.failure_reason == "first"
 
 
 # ================================================================== #
@@ -242,23 +307,47 @@ class TestStart:
         mock_nats_client.subscribe.assert_awaited_once()
         call_kwargs = mock_nats_client.subscribe.call_args.kwargs
         assert call_kwargs["subject"] == INPUT_SUBJECT
-        assert call_kwargs["durable_name"] == DURABLE_NAME
+        assert call_kwargs["durable_name"] == f'{DURABLE_NAME}_sre_test_diagnosis'
         assert call_kwargs["handler"] == agent.handle_message
 
     async def test_start_spawns_heartbeat_task(self, started_agent):
-        assert started_agent._heartbeat_task is not None
-        assert isinstance(started_agent._heartbeat_task, asyncio.Task)
-        assert not started_agent._heartbeat_task.done()
+        task, _critical = started_agent._tasks["heartbeat"]
+        assert isinstance(task, asyncio.Task)
+        assert not task.done()
         assert started_agent._running is True
 
-    async def test_start_connects_before_subscribing(self,agent, mock_nats_client):
+    async def test_start_connects_before_subscribing(self,agent, mock_nats_client, mocker):
         call_order = []
+        mock_nats_client.set_connection_lost_callback.side_effect = lambda cb: call_order.append("callback")
         mock_nats_client.connect.side_effect = lambda: call_order.append("connect")
+        mocker.patch.object(agent, "on_start", side_effect=lambda: call_order.append("on_start"))
         mock_nats_client.subscribe.side_effect = lambda **_: call_order.append("subscribe")
 
         await agent.start()
 
-        assert call_order == ["connect", "subscribe"]
+        assert call_order == ["callback", "connect", "on_start", "subscribe"]
+
+    async def test_connection_loss_marks_agent_failed(self, started_agent, mock_nats_client):
+        on_lost = mock_nats_client.set_connection_lost_callback.call_args.args[0]
+        on_lost()
+        assert started_agent.failed.is_set()
+        assert started_agent.failure_reason == "nats connection failed"
+
+    async def test_failed_subscription_raises_and_cleans_up(self, agent, mock_nats_client, mock_logger):
+        mock_nats_client.subscribe.side_effect = RuntimeError("no stream")
+        with pytest.raises(RuntimeError, match="no stream"):
+            await agent.start()
+        assert "heartbeat" not in agent._tasks
+        mock_nats_client.close.assert_awaited_once()
+        mock_nats_client.kv_delete.assert_not_awaited()
+        assert mock_logger.error.call_args_list[0].args[0] == "nats_subscription_failed"
+
+    async def test_connect_failure_raises_and_cleans_up(self, agent, mock_nats_client):
+        mock_nats_client.connect.side_effect = ConnectionError("nats down")
+        with pytest.raises(ConnectionError):
+            await agent.start()
+        mock_nats_client.subscribe.assert_not_awaited()
+        mock_nats_client.close.assert_awaited_once()
 
 # ================================================================== #
 # Stop                                                               #
@@ -268,9 +357,10 @@ class TestStop:
     async def test_start_without_start_is_safe(self, agent, mock_nats_client):
         await agent.stop()
         mock_nats_client.close.assert_awaited_once()
+        mock_nats_client.kv_delete.assert_not_awaited()
 
-    async def test_stop_cancels_heartbeat_task(self, started_agent, mock_nats_client):
-        task = started_agent._heartbeat_task
+    async def test_stop_cancels_heartbeat_task(self, started_agent):
+        task = started_agent._tasks["heartbeat"][0]
         assert not task.done()
 
         await started_agent.stop()
@@ -286,6 +376,40 @@ class TestStop:
         await started_agent.stop()
 
         await started_agent.stop()
+
+    async def test_stop_is_idempotent(self, started_agent, mock_nats_client):
+        await started_agent.stop()
+        await started_agent.stop()
+        mock_nats_client.close.assert_awaited_once()
+        mock_nats_client.kv_delete.assert_awaited_once()
+
+    async def test_stop_deletes_the_heartbeat_key(self, started_agent, mock_nats_client):
+        await started_agent.stop()
+        mock_nats_client.kv_delete.assert_awaited_once_with(AGENT_HEARTBEAT_BUCKET, "test-agent-1")
+
+    async def test_stop_runs_in_the_documented_order(self, started_agent, mock_nats_client, mocker):
+        order = []
+        mocker.patch.object(started_agent, "on_stop", side_effect=lambda: order.append("on_stop"))
+        mock_nats_client.kv_delete.side_effect = lambda *a: order.append("kv_delete")
+        mock_nats_client.close.side_effect = lambda: order.append("close")
+        task, _ = started_agent._tasks["heartbeat"]
+
+        await started_agent.stop()
+
+        assert order == ["on_stop", "kv_delete", "close"]
+        assert task.done()
+
+    async def test_on_stop_failure_does_not_block_shutdown(self, started_agent, mock_nats_client, mock_logger, mocker):
+        mocker.patch.object(started_agent, "on_stop", side_effect=RuntimeError("cleanup failed"))
+        await started_agent.stop()
+        mock_nats_client.close.assert_awaited_once()
+        mock_logger.error.assert_any_call("on_stop_failed", exc_info=True)
+
+    async def test_kv_delete_failure_does_not_block_close(self, started_agent, mock_nats_client, mock_logger):
+        mock_nats_client.kv_delete.side_effect = RuntimeError("kv down")
+        await started_agent.stop()
+        mock_nats_client.close.assert_awaited_once()
+        mock_logger.warning.assert_any_call("heartbeat_key_delete_failed", exc_info=True)
 
 # ================================================================== #
 # Publish                                                            #
@@ -460,4 +584,26 @@ class TestHeartbeatLoop:
         await agent._heartbeat_loop()
         mock_nats_client.publish.assert_not_awaited()
         mock_nats_client.kv_put.assert_not_awaited()
-    
+
+    async def test_reports_degraded_status_and_task_names(self, agent, mock_nats_client, mocker):
+        mocker.patch("asyncio.sleep",
+                    new=mocker.AsyncMock(side_effect=lambda *_: setattr(agent, "_running", False)))
+        agent._running = True
+        agent._degraded.add("detector")
+
+        await agent._heartbeat_loop()
+
+        stored = json.loads(mock_nats_client.kv_put.call_args.args[2])
+        assert stored["status"] == "degraded"
+        assert stored["degraded_tasks"] == ["detector"]
+
+    async def test_iteration_error_is_logged_and_the_loop_still_sleeps(self, agent, settings, mock_logger, mocker):
+        mock_sleep = mocker.patch("asyncio.sleep",
+                                new=mocker.AsyncMock(side_effect=lambda *_: setattr(agent, "_running", False)))
+        mocker.patch("sre_shared.agents.base.build_message", side_effect=RuntimeError("cannot build"))
+        agent._running = True
+
+        await agent._heartbeat_loop()
+
+        mock_logger.warning.assert_any_call("heartbeat_iteration_failed", exc_info=True)
+        mock_sleep.assert_awaited_once_with(settings.agent_heartbeat_interval_seconds)
